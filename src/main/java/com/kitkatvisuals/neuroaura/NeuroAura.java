@@ -29,9 +29,6 @@ import java.nio.file.Path;
  */
 public final class NeuroAura implements ClientModInitializer {
     // Tunables, not measured on any server.
-    private static final long MIN_HITS_TO_RUN = 200;
-    private static final double REACH = 3.0;
-    private static final double MAX_FOV_DEG = 100.0;
     private static final int SAVE_EVERY_HITS = 25;
     private static final String CATEGORY = "category.kitkatvisuals.neuroaura";
 
@@ -39,6 +36,7 @@ public final class NeuroAura implements ClientModInitializer {
     private static Path modelFile;
     private static KeyBinding toggleAuraKey;
     private static KeyBinding toggleLearnKey;
+    private static KeyBinding openGuiKey;
 
     private static boolean auraOn = false;
     private static boolean learning = true;
@@ -63,6 +61,7 @@ public final class NeuroAura implements ClientModInitializer {
         initialized = true;
 
         modelFile = FabricLoader.getInstance().getConfigDir().resolve("kitkatvisuals").resolve("neuroaura.model");
+        NeuroAuraConfig.load(FabricLoader.getInstance().getConfigDir().resolve("kitkatvisuals").resolve("neuroaura.properties"));
         MODEL.load(modelFile);
         lastSavedAtHits = MODEL.hits();
 
@@ -70,6 +69,8 @@ public final class NeuroAura implements ClientModInitializer {
             "key.kitkatvisuals.neuroaura.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_BRACKET, CATEGORY));
         toggleLearnKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
             "key.kitkatvisuals.neuroaura.learn", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_LEFT_BRACKET, CATEGORY));
+        openGuiKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+            "key.kitkatvisuals.neuroaura.gui", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, CATEGORY));
 
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
             if (world.isClient) onPlayerAttack(player, entity);
@@ -77,6 +78,18 @@ public final class NeuroAura implements ClientModInitializer {
         });
         ClientTickEvents.END_CLIENT_TICK.register(NeuroAura::onTick);
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> saveModel());
+    }
+
+    public static boolean isAuraOn() { return auraOn; }
+    public static boolean isLearning() { return learning; }
+    public static void setLearning(boolean on) { learning = on; }
+    public static long hits() { return MODEL.hits(); }
+
+    /** Returns false (and stays off) when turning on without enough recorded hits. */
+    public static boolean setAura(boolean on) {
+        if (on && !MODEL.ready(NeuroAuraConfig.minHits)) return false;
+        auraOn = on;
+        return true;
     }
 
     private static void onPlayerAttack(PlayerEntity attacker, Entity entity) {
@@ -120,21 +133,24 @@ public final class NeuroAura implements ClientModInitializer {
         }
         turnSpeed = Math.abs(signedTurn(player));
 
+        while (openGuiKey.wasPressed()) {
+            if (mc.currentScreen == null) mc.setScreen(new NeuroAuraScreen());
+        }
         while (toggleLearnKey.wasPressed()) {
             learning = !learning;
             player.sendMessage(Text.literal("NeuroAura: learning " + (learning ? "ON" : "OFF")
                 + " (" + MODEL.hits() + " hits)"), true);
         }
         while (toggleAuraKey.wasPressed()) {
-            if (!auraOn && !MODEL.ready(MIN_HITS_TO_RUN)) {
-                player.sendMessage(Text.literal("NeuroAura: need " + MIN_HITS_TO_RUN + " hits, have " + MODEL.hits()), true);
+            if (!auraOn && !MODEL.ready(NeuroAuraConfig.minHits)) {
+                player.sendMessage(Text.literal("NeuroAura: need " + NeuroAuraConfig.minHits + " hits, have " + MODEL.hits()), true);
             } else {
                 auraOn = !auraOn;
                 player.sendMessage(Text.literal("NeuroAura: " + (auraOn ? "ON" : "OFF")), true);
             }
         }
 
-        if (auraOn && mc.currentScreen == null && player.isAlive() && MODEL.ready(MIN_HITS_TO_RUN)) {
+        if (auraOn && mc.currentScreen == null && player.isAlive() && MODEL.ready(NeuroAuraConfig.minHits)) {
             runAura(mc, player);
         }
         prevYaw = player.getYaw();
@@ -187,9 +203,9 @@ public final class NeuroAura implements ClientModInitializer {
             if (other == player || !other.isAlive() || other.isSpectator()) continue;
             Vec3d to = other.getBoundingBox().getCenter().subtract(eye);
             double dist = to.length();
-            if (dist > REACH + 1.5 || dist < 1e-3) continue;
+            if (dist > NeuroAuraConfig.reach + 1.5 || dist < 1e-3) continue;
             double yawDiff = Math.abs(AimMath.wrapDegrees(AimMath.yawTo(to.x, to.z) - player.getYaw()));
-            if (yawDiff > MAX_FOV_DEG / 2.0) continue;
+            if (yawDiff > NeuroAuraConfig.fov / 2.0) continue;
             if (yawDiff < bestAngle) {
                 bestAngle = yawDiff;
                 best = other;
@@ -200,7 +216,7 @@ public final class NeuroAura implements ClientModInitializer {
 
     private static boolean crosshairOnTarget(ClientPlayerEntity player, LivingEntity target) {
         Vec3d eye = player.getEyePos();
-        Vec3d end = eye.add(player.getRotationVec(1.0f).multiply(REACH));
+        Vec3d end = eye.add(player.getRotationVec(1.0f).multiply(NeuroAuraConfig.reach));
         Box box = target.getBoundingBox().expand(target.getTargetingMargin());
         return box.raycast(eye, end).isPresent();
     }
