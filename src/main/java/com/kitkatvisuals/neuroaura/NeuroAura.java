@@ -4,6 +4,7 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.MinecraftClient;
@@ -13,6 +14,9 @@ import net.minecraft.client.util.InputUtil;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.LivingEntity;
 import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.text.Text;
 import net.minecraft.util.ActionResult;
 import net.minecraft.util.Hand;
@@ -51,6 +55,15 @@ public final class NeuroAura implements ClientModInitializer {
     private static long lastSavedAtHits = 0;
     private static boolean initialized = false;
 
+    // Smooth aiming: the tick decides the goal, every rendered frame eases the camera toward it.
+    private static boolean hasGoal = false;
+    private static double goalYaw = 0.0;
+    private static double goalPitch = 0.0;
+    private static double offYaw = 0.0;
+    private static double offPitch = 0.0;
+    private static boolean haveOffset = false;
+    private static long lastFrameNanos = 0;
+
     @Override
     public void onInitializeClient() {
         init();
@@ -77,6 +90,7 @@ public final class NeuroAura implements ClientModInitializer {
             return ActionResult.PASS;
         });
         ClientTickEvents.END_CLIENT_TICK.register(NeuroAura::onTick);
+        WorldRenderEvents.START.register(ctx -> onFrame(MinecraftClient.getInstance()));
         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> saveModel());
     }
 
@@ -89,6 +103,7 @@ public final class NeuroAura implements ClientModInitializer {
     public static boolean setAura(boolean on) {
         if (on && !MODEL.ready(NeuroAuraConfig.minHits)) return false;
         auraOn = on;
+        if (!on) { hasGoal = false; haveOffset = false; }
         return true;
     }
 
@@ -96,6 +111,7 @@ public final class NeuroAura implements ClientModInitializer {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (auraIsAttacking || !learning || mc.player == null || attacker != mc.player) return;
         if (!(entity instanceof LivingEntity target) || !target.isAlive()) return;
+        if (NeuroAuraConfig.weaponOnly && !holdingWeapon(mc.player)) return;
 
         Vec3d eye = mc.player.getEyePos();
         Vec3d center = target.getBoundingBox().getCenter();
@@ -129,6 +145,7 @@ public final class NeuroAura implements ClientModInitializer {
         ClientPlayerEntity player = mc.player;
         if (player == null || mc.world == null) {
             prevYaw = Float.NaN;
+            hasGoal = false;
             return;
         }
         turnSpeed = Math.abs(signedTurn(player));
@@ -152,13 +169,30 @@ public final class NeuroAura implements ClientModInitializer {
 
         if (auraOn && mc.currentScreen == null && player.isAlive() && MODEL.ready(NeuroAuraConfig.minHits)) {
             runAura(mc, player);
+        } else if (mc.currentScreen == null) {
+            hasGoal = false;
+            haveOffset = false;
         }
         prevYaw = player.getYaw();
     }
 
+    private static boolean holdingWeapon(PlayerEntity player) {
+        ItemStack stack = player.getMainHandStack();
+        return stack.isIn(ItemTags.SWORDS) || stack.isIn(ItemTags.AXES)
+            || stack.isOf(Items.MACE) || stack.isOf(Items.TRIDENT);
+    }
+
     private static void runAura(MinecraftClient mc, ClientPlayerEntity player) {
+        hasGoal = false;
+        if (NeuroAuraConfig.weaponOnly && !holdingWeapon(player)) {
+            haveOffset = false;
+            return;
+        }
         LivingEntity target = pickTarget(mc, player);
-        if (target == null) return;
+        if (target == null) {
+            haveOffset = false;
+            return;
+        }
 
         Vec3d eye = player.getEyePos();
         Vec3d center = target.getBoundingBox().getCenter();
@@ -170,15 +204,26 @@ public final class NeuroAura implements ClientModInitializer {
         double pitchToCenter = AimMath.pitchTo(toTarget.x, toTarget.y, toTarget.z);
         double[] speeds = AimMath.relativeSpeeds(toTarget.x, toTarget.z,
             target.getX() - target.prevX, target.getZ() - target.prevZ);
-        double[] features = AimMath.features(distance, speeds[0], speeds[1], signedTurn(player), player.getPitch());
+        // The model only saw hits up to 6 blocks, so cap the distance it is asked about.
+        double[] features = AimMath.features(Math.min(distance, 6.0), speeds[0], speeds[1],
+            signedTurn(player), player.getPitch());
         double[] offset = MODEL.predictOffset(features);
 
-        double goalYaw = yawToCenter + offset[0];
-        double goalPitch = AimMath.clamp(pitchToCenter + offset[1], -90.0, 90.0);
-        double step = MODEL.sampleTurnStep();
-        player.setYaw((float) AimMath.stepToward(player.getYaw(), goalYaw, step));
-        player.setPitch((float) AimMath.clamp(AimMath.stepToward(player.getPitch(), goalPitch, step), -90.0, 90.0));
+        // Low-pass the predicted offset so the aim point does not jitter from tick to tick.
+        if (!haveOffset) {
+            offYaw = offset[0];
+            offPitch = offset[1];
+            haveOffset = true;
+        } else {
+            offYaw += (offset[0] - offYaw) * 0.15;
+            offPitch += (offset[1] - offPitch) * 0.15;
+        }
+        goalYaw = yawToCenter + offYaw;
+        goalPitch = AimMath.clamp(pitchToCenter + offPitch, -90.0, 90.0);
+        hasGoal = true;
 
+        // Attacking is limited to normal reach, aiming is not.
+        if (distance > NeuroAuraConfig.reach + 0.5) return;
         if (!crosshairOnTarget(player, target)) return;
         if (player.getAttackCooldownProgress(0.5f) < plannedCooldown) return;
         if (lastHitTick != Long.MIN_VALUE && tickCounter - lastHitTick < plannedGap) return;
@@ -195,6 +240,21 @@ public final class NeuroAura implements ClientModInitializer {
         plannedCooldown = MODEL.sampleCooldownThreshold();
     }
 
+    /** Runs every rendered frame: eases the view toward the goal, so there are no 20 Hz steps. */
+    private static void onFrame(MinecraftClient mc) {
+        long now = System.nanoTime();
+        double dt = lastFrameNanos == 0 ? 0.0 : Math.min(0.1, (now - lastFrameNanos) / 1.0e9);
+        lastFrameNanos = now;
+        ClientPlayerEntity player = mc.player;
+        if (!hasGoal || dt <= 0.0 || player == null || mc.world == null || mc.currentScreen != null) return;
+
+        double k = 1.0 - Math.exp(-dt * NeuroAuraConfig.aimSpeed);
+        double dyaw = AimMath.wrapDegrees(goalYaw - player.getYaw());
+        double dpitch = goalPitch - player.getPitch();
+        // changeLookDirection moves yaw/pitch and the previous values together, so the camera stays smooth.
+        player.changeLookDirection(dyaw * k / 0.15, dpitch * k / 0.15);
+    }
+
     private static LivingEntity pickTarget(MinecraftClient mc, ClientPlayerEntity player) {
         Vec3d eye = player.getEyePos();
         LivingEntity best = null;
@@ -203,7 +263,8 @@ public final class NeuroAura implements ClientModInitializer {
             if (other == player || !other.isAlive() || other.isSpectator()) continue;
             Vec3d to = other.getBoundingBox().getCenter().subtract(eye);
             double dist = to.length();
-            if (dist > NeuroAuraConfig.reach + 1.5 || dist < 1e-3) continue;
+            if (dist > NeuroAuraConfig.aimRange || dist < 1e-3) continue;
+            if (!player.canSee(other)) continue;
             double yawDiff = Math.abs(AimMath.wrapDegrees(AimMath.yawTo(to.x, to.z) - player.getYaw()));
             if (yawDiff > NeuroAuraConfig.fov / 2.0) continue;
             if (yawDiff < bestAngle) {
