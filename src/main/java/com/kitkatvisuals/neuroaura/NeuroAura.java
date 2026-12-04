@@ -36,14 +36,19 @@ public final class NeuroAura implements ClientModInitializer {
     private static final int SAVE_EVERY_HITS = 25;
     private static final String CATEGORY = "category.kitkatvisuals.neuroaura";
 
-    private static final NeuroAuraModel MODEL = new NeuroAuraModel();
-    private static Path modelFile;
+    // The aura can run as soon as the selected profile holds this many recorded hits.
+    // Few hits means a rough imitation; quality grows with the amount of recorded play.
+    private static final int MIN_HITS_TO_RUN = 1;
+
+    private static NeuroAuraModel model = new NeuroAuraModel();
+    private static Path profilesDir;
+    private static String profileName = null;
     private static KeyBinding toggleAuraKey;
     private static KeyBinding toggleLearnKey;
     private static KeyBinding openGuiKey;
 
     private static boolean auraOn = false;
-    private static boolean learning = true;
+    private static boolean recording = false;
     private static boolean auraIsAttacking = false;
 
     private static long tickCounter = 0;
@@ -73,10 +78,12 @@ public final class NeuroAura implements ClientModInitializer {
         if (initialized) return;
         initialized = true;
 
-        modelFile = FabricLoader.getInstance().getConfigDir().resolve("kitkatvisuals").resolve("neuroaura.model");
-        NeuroAuraConfig.load(FabricLoader.getInstance().getConfigDir().resolve("kitkatvisuals").resolve("neuroaura.properties"));
-        MODEL.load(modelFile);
-        lastSavedAtHits = MODEL.hits();
+        Path base = FabricLoader.getInstance().getConfigDir().resolve("kitkatvisuals");
+        profilesDir = base.resolve("neuroaura-profiles");
+        NeuroAuraConfig.load(base.resolve("neuroaura.properties"));
+        NeuroAuraProfiles.migrateLegacy(base.resolve("neuroaura.model"), profilesDir);
+        String saved = NeuroAuraConfig.profile == null ? null : NeuroAuraProfiles.find(profilesDir, NeuroAuraConfig.profile);
+        if (saved != null) loadProfile(saved);
 
         toggleAuraKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
             "key.kitkatvisuals.neuroaura.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_BRACKET, CATEGORY));
@@ -95,21 +102,80 @@ public final class NeuroAura implements ClientModInitializer {
     }
 
     public static boolean isAuraOn() { return auraOn; }
-    public static boolean isLearning() { return learning; }
-    public static void setLearning(boolean on) { learning = on; }
-    public static long hits() { return MODEL.hits(); }
+    public static boolean isRecording() { return recording; }
+    public static long hits() { return model.hits(); }
+    public static String profileName() { return profileName; }
+    public static Path profilesDir() { return profilesDir; }
 
-    /** Returns false (and stays off) when turning on without enough recorded hits. */
+    /** Null when the aura may be turned on, otherwise the reason it may not. */
+    public static String auraBlockReason() {
+        if (profileName == null) return "No profile selected";
+        if (!model.ready(MIN_HITS_TO_RUN)) return "Profile is empty, record some hits first";
+        return null;
+    }
+
+    /** Returns false (and stays off) when turning on without a usable profile. */
     public static boolean setAura(boolean on) {
-        if (on && !MODEL.ready(NeuroAuraConfig.minHits)) return false;
+        if (on && auraBlockReason() != null) return false;
         auraOn = on;
         if (!on) { hasGoal = false; haveOffset = false; }
         return true;
     }
 
+    /** Starts or stops recording into the selected profile. Returns false when no profile is selected. Stopping saves the profile. */
+    public static boolean setRecording(boolean on) {
+        if (on && profileName == null) return false;
+        if (recording == on) return true;
+        recording = on;
+        lastHitTick = Long.MIN_VALUE;
+        if (!on) saveModel();
+        return true;
+    }
+
+    /** Switches to an existing profile. Returns null on success, otherwise an error text. */
+    public static String selectProfile(String name) {
+        String actual = NeuroAuraProfiles.find(profilesDir, name);
+        if (actual == null) return "No such profile";
+        setRecording(false);
+        saveModel();
+        loadProfile(actual);
+        if (auraOn && auraBlockReason() != null) auraOn = false;
+        NeuroAuraConfig.profile = actual;
+        NeuroAuraConfig.save();
+        return null;
+    }
+
+    /** Creates an empty profile and selects it. Returns null on success, otherwise an error text. */
+    public static String createProfile(String raw) {
+        String name = NeuroAuraProfiles.sanitize(raw);
+        if (name == null) return "Bad name: letters, digits, _ and -, up to " + NeuroAuraProfiles.MAX_NAME;
+        if (NeuroAuraProfiles.find(profilesDir, name) != null) return "Profile already exists";
+        setRecording(false);
+        saveModel();
+        try {
+            new NeuroAuraModel().save(NeuroAuraProfiles.file(profilesDir, name));
+        } catch (IOException e) {
+            return "Cannot write the profile file";
+        }
+        return selectProfile(name);
+    }
+
+    private static void loadProfile(String name) {
+        NeuroAuraModel fresh = new NeuroAuraModel();
+        fresh.load(NeuroAuraProfiles.file(profilesDir, name)); // false = missing or invalid file: the profile starts empty
+        model = fresh;
+        profileName = name;
+        lastSavedAtHits = model.hits();
+        lastHitTick = Long.MIN_VALUE;
+        plannedGap = 10;
+        plannedCooldown = 0.95;
+        hasGoal = false;
+        haveOffset = false;
+    }
+
     private static void onPlayerAttack(PlayerEntity attacker, Entity entity) {
         MinecraftClient mc = MinecraftClient.getInstance();
-        if (auraIsAttacking || !learning || mc.player == null || attacker != mc.player) return;
+        if (auraIsAttacking || auraOn || !recording || profileName == null || mc.player == null || attacker != mc.player) return;
         if (!(entity instanceof LivingEntity target) || !target.isAlive()) return;
         if (NeuroAuraConfig.weaponOnly && !holdingWeapon(mc.player)) return;
 
@@ -129,11 +195,11 @@ public final class NeuroAura implements ClientModInitializer {
         double[] features = AimMath.features(distance, speeds[0], speeds[1], signedTurn(mc.player), mc.player.getPitch());
 
         int gap = lastHitTick == Long.MIN_VALUE ? -1 : (int) (tickCounter - lastHitTick);
-        MODEL.recordHit(features, offsetYaw, offsetPitch,
+        model.recordHit(features, offsetYaw, offsetPitch,
             mc.player.getAttackCooldownProgress(0.5f), gap, turnSpeed);
         lastHitTick = tickCounter;
 
-        if (MODEL.hits() - lastSavedAtHits >= SAVE_EVERY_HITS) saveModel();
+        if (model.hits() - lastSavedAtHits >= SAVE_EVERY_HITS) saveModel();
     }
 
     private static double signedTurn(ClientPlayerEntity player) {
@@ -154,20 +220,24 @@ public final class NeuroAura implements ClientModInitializer {
             if (mc.currentScreen == null) mc.setScreen(new NeuroAuraScreen());
         }
         while (toggleLearnKey.wasPressed()) {
-            learning = !learning;
-            player.sendMessage(Text.literal("NeuroAura: learning " + (learning ? "ON" : "OFF")
-                + " (" + MODEL.hits() + " hits)"), true);
+            if (!setRecording(!recording)) {
+                player.sendMessage(Text.literal("NeuroAura: select or create a profile first (settings screen)"), true);
+            } else {
+                player.sendMessage(Text.literal("NeuroAura: recording " + (recording ? "ON" : "OFF")
+                    + " [" + profileName + "] (" + model.hits() + " hits)"), true);
+            }
         }
         while (toggleAuraKey.wasPressed()) {
-            if (!auraOn && !MODEL.ready(NeuroAuraConfig.minHits)) {
-                player.sendMessage(Text.literal("NeuroAura: need " + NeuroAuraConfig.minHits + " hits, have " + MODEL.hits()), true);
+            String reason = auraOn ? null : auraBlockReason();
+            if (reason != null) {
+                player.sendMessage(Text.literal("NeuroAura: " + reason), true);
             } else {
                 auraOn = !auraOn;
                 player.sendMessage(Text.literal("NeuroAura: " + (auraOn ? "ON" : "OFF")), true);
             }
         }
 
-        if (auraOn && mc.currentScreen == null && player.isAlive() && MODEL.ready(NeuroAuraConfig.minHits)) {
+        if (auraOn && mc.currentScreen == null && player.isAlive() && model.ready(MIN_HITS_TO_RUN)) {
             runAura(mc, player);
         } else if (mc.currentScreen == null) {
             hasGoal = false;
@@ -207,7 +277,7 @@ public final class NeuroAura implements ClientModInitializer {
         // The model only saw hits up to 6 blocks, so cap the distance it is asked about.
         double[] features = AimMath.features(Math.min(distance, 6.0), speeds[0], speeds[1],
             signedTurn(player), player.getPitch());
-        double[] offset = MODEL.predictOffset(features);
+        double[] offset = model.predictOffset(features);
 
         // Low-pass the predicted offset so the aim point does not jitter from tick to tick.
         if (!haveOffset) {
@@ -236,8 +306,8 @@ public final class NeuroAura implements ClientModInitializer {
             auraIsAttacking = false;
         }
         lastHitTick = tickCounter;
-        plannedGap = Math.max(1, MODEL.sampleGapTicks());
-        plannedCooldown = MODEL.sampleCooldownThreshold();
+        plannedGap = Math.max(1, model.sampleGapTicks());
+        plannedCooldown = model.sampleCooldownThreshold();
     }
 
     /** Runs every rendered frame: eases the view toward the goal, so there are no 20 Hz steps. */
@@ -283,9 +353,10 @@ public final class NeuroAura implements ClientModInitializer {
     }
 
     private static void saveModel() {
+        if (profileName == null) return;
         try {
-            MODEL.save(modelFile);
-            lastSavedAtHits = MODEL.hits();
+            model.save(NeuroAuraProfiles.file(profilesDir, profileName));
+            lastSavedAtHits = model.hits();
         } catch (IOException e) {
             // keep playing; the next save attempt retries
         }

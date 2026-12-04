@@ -4,16 +4,22 @@ import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.SliderWidget;
+import net.minecraft.client.gui.widget.TextFieldWidget;
 import net.minecraft.text.Text;
 
+import java.util.List;
 import java.util.function.DoubleConsumer;
 
-/** Settings screen. Opens with the GUI key (Right Shift by default). */
+/** Settings and profile screen. Opens with the GUI key (Right Shift by default). */
 public final class NeuroAuraScreen extends Screen {
+    private ButtonWidget profileButton;
     private ButtonWidget auraButton;
-    private ButtonWidget learnButton;
+    private ButtonWidget recordButton;
     private ButtonWidget weaponButton;
+    private TextFieldWidget nameField;
+    private List<String> profiles = List.of();
     private String status = "";
+    private int statusColor = 0xFF5555;
 
     public NeuroAuraScreen() {
         super(Text.literal("NeuroAura"));
@@ -22,53 +28,111 @@ public final class NeuroAuraScreen extends Screen {
     @Override
     protected void init() {
         int w = 150, h = 20, gap = 24, colGap = 6;
+        int fullW = w * 2 + colGap;
         int xl = this.width / 2 - w - colGap / 2;
         int xr = this.width / 2 + colGap / 2;
-        int y = this.height / 2 - 52;
+        int y = this.height / 2 - 84;
 
-        // left column: switches and the hit threshold
+        profiles = NeuroAuraProfiles.list(NeuroAura.profilesDir());
+
+        // row 0: profile picker (click = next profile)
+        profileButton = this.addDrawableChild(ButtonWidget.builder(profileText(), b -> cycleProfile())
+            .dimensions(xl, y, fullW, h).build());
+
+        // row 1: new profile name + Create
+        nameField = new TextFieldWidget(this.textRenderer, xl, y + gap, 200, h, Text.literal("Profile name"));
+        nameField.setMaxLength(NeuroAuraProfiles.MAX_NAME);
+        nameField.setTextPredicate(NeuroAuraProfiles::allowedText);
+        this.addDrawableChild(nameField);
+        this.addDrawableChild(ButtonWidget.builder(Text.literal("Create"), b -> createProfile())
+            .dimensions(xl + 206, y + gap, fullW - 206, h).build());
+
+        // row 2: aura and recording switches
         auraButton = this.addDrawableChild(ButtonWidget.builder(auraText(), b -> {
-            if (!NeuroAura.setAura(!NeuroAura.isAuraOn())) {
-                status = "Need " + NeuroAuraConfig.minHits + " hits, have " + NeuroAura.hits();
+            if (NeuroAura.isAuraOn()) {
+                NeuroAura.setAura(false);
+                setStatus("", false);
+            } else if (!NeuroAura.setAura(true)) {
+                setStatus(NeuroAura.auraBlockReason(), true);
             } else {
-                status = "";
+                setStatus("", false);
             }
-            b.setMessage(auraText());
-        }).dimensions(xl, y, w, h).build());
+            refreshTexts();
+        }).dimensions(xl, y + gap * 2, w, h).build());
 
-        learnButton = this.addDrawableChild(ButtonWidget.builder(learnText(), b -> {
-            NeuroAura.setLearning(!NeuroAura.isLearning());
-            b.setMessage(learnText());
-        }).dimensions(xl, y + gap, w, h).build());
+        recordButton = this.addDrawableChild(ButtonWidget.builder(recordText(), b -> {
+            if (!NeuroAura.setRecording(!NeuroAura.isRecording())) {
+                setStatus("Select or create a profile first", true);
+            } else {
+                setStatus("", false);
+            }
+            refreshTexts();
+        }).dimensions(xr, y + gap * 2, w, h).build());
 
+        // rows 3-5: options
         weaponButton = this.addDrawableChild(ButtonWidget.builder(weaponText(), b -> {
             NeuroAuraConfig.weaponOnly = !NeuroAuraConfig.weaponOnly;
             b.setMessage(weaponText());
-        }).dimensions(xl, y + gap * 2, w, h).build());
+        }).dimensions(xl, y + gap * 3, w, h).build());
 
-        this.addDrawableChild(new ValueSlider(xl, y + gap * 3, w, h, "Min hits", NeuroAuraConfig.MIN_HITS_MIN,
-            NeuroAuraConfig.MIN_HITS_MAX, true, NeuroAuraConfig.minHits, v -> NeuroAuraConfig.minHits = (int) v));
-
-        // right column: aiming
-        this.addDrawableChild(new ValueSlider(xr, y, w, h, "Hit reach", NeuroAuraConfig.REACH_MIN,
+        this.addDrawableChild(new ValueSlider(xr, y + gap * 3, w, h, "Hit reach", NeuroAuraConfig.REACH_MIN,
             NeuroAuraConfig.REACH_MAX, false, NeuroAuraConfig.reach, v -> NeuroAuraConfig.reach = v));
-        this.addDrawableChild(new ValueSlider(xr, y + gap, w, h, "Aim range", NeuroAuraConfig.RANGE_MIN,
+        this.addDrawableChild(new ValueSlider(xl, y + gap * 4, w, h, "Aim range", NeuroAuraConfig.RANGE_MIN,
             NeuroAuraConfig.RANGE_MAX, false, NeuroAuraConfig.aimRange, v -> NeuroAuraConfig.aimRange = v));
-        this.addDrawableChild(new ValueSlider(xr, y + gap * 2, w, h, "Aim speed", NeuroAuraConfig.SPEED_MIN,
+        this.addDrawableChild(new ValueSlider(xr, y + gap * 4, w, h, "Aim speed", NeuroAuraConfig.SPEED_MIN,
             NeuroAuraConfig.SPEED_MAX, false, NeuroAuraConfig.aimSpeed, v -> NeuroAuraConfig.aimSpeed = v));
-        this.addDrawableChild(new ValueSlider(xr, y + gap * 3, w, h, "FOV", NeuroAuraConfig.FOV_MIN,
+        this.addDrawableChild(new ValueSlider(xl, y + gap * 5, w, h, "FOV", NeuroAuraConfig.FOV_MIN,
             NeuroAuraConfig.FOV_MAX, true, NeuroAuraConfig.fov, v -> NeuroAuraConfig.fov = v));
 
         this.addDrawableChild(ButtonWidget.builder(Text.literal("Done"), b -> this.close())
-            .dimensions(this.width / 2 - 75, y + gap * 4 + 6, 150, h).build());
+            .dimensions(xr, y + gap * 5, w, h).build());
+    }
+
+    private void cycleProfile() {
+        if (profiles.isEmpty()) {
+            setStatus("No profiles yet: type a name and press Create", true);
+            return;
+        }
+        int next = (profiles.indexOf(NeuroAura.profileName()) + 1) % profiles.size();
+        String error = NeuroAura.selectProfile(profiles.get(next));
+        setStatus(error == null ? "" : error, error != null);
+        refreshTexts();
+    }
+
+    private void createProfile() {
+        String error = NeuroAura.createProfile(nameField.getText());
+        if (error != null) {
+            setStatus(error, true);
+            return;
+        }
+        profiles = NeuroAuraProfiles.list(NeuroAura.profilesDir());
+        nameField.setText("");
+        setStatus("Created and selected: " + NeuroAura.profileName(), false);
+        refreshTexts();
+    }
+
+    private void setStatus(String text, boolean error) {
+        status = text == null ? "" : text;
+        statusColor = error ? 0xFF5555 : 0x55FF55;
+    }
+
+    private void refreshTexts() {
+        profileButton.setMessage(profileText());
+        auraButton.setMessage(auraText());
+        recordButton.setMessage(recordText());
+    }
+
+    private static Text profileText() {
+        String name = NeuroAura.profileName();
+        return Text.literal("Profile: " + (name == null ? "none" : name) + " (click: next)");
     }
 
     private static Text auraText() {
         return Text.literal("Aura: " + (NeuroAura.isAuraOn() ? "ON" : "OFF"));
     }
 
-    private static Text learnText() {
-        return Text.literal("Learning: " + (NeuroAura.isLearning() ? "ON" : "OFF"));
+    private static Text recordText() {
+        return Text.literal("Recording: " + (NeuroAura.isRecording() ? "ON" : "OFF"));
     }
 
     private static Text weaponText() {
@@ -79,12 +143,14 @@ public final class NeuroAuraScreen extends Screen {
     public void render(DrawContext context, int mouseX, int mouseY, float delta) {
         super.render(context, mouseX, mouseY, delta);
         int cx = this.width / 2;
-        int top = this.height / 2 - 52;
-        context.drawCenteredTextWithShadow(this.textRenderer, this.title, cx, top - 28, 0xFFFFFF);
+        int top = this.height / 2 - 84;
+        String name = NeuroAura.profileName();
+        context.drawCenteredTextWithShadow(this.textRenderer, this.title, cx, top - 26, 0xFFFFFF);
         context.drawCenteredTextWithShadow(this.textRenderer,
-            Text.literal("Recorded hits: " + NeuroAura.hits() + " / " + NeuroAuraConfig.minHits), cx, top - 14, 0xAAAAAA);
+            Text.literal(name == null ? "No profile selected" : "[" + name + "] recorded hits: " + NeuroAura.hits()),
+            cx, top - 13, 0xAAAAAA);
         if (!status.isEmpty()) {
-            context.drawCenteredTextWithShadow(this.textRenderer, Text.literal(status), cx, top + 24 * 4 + 32, 0xFF5555);
+            context.drawCenteredTextWithShadow(this.textRenderer, Text.literal(status), cx, top + 24 * 6 + 4, statusColor);
         }
     }
 
