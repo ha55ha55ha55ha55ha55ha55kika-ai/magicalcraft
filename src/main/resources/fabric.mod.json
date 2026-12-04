@@ -1,0 +1,19 @@
+{
+	"schemaVersion": 1,
+	"id": "neuroaura",
+	"version": "${version}",
+	"name": "NeuroAura",
+	"description": "Client-side module that learns the player's own hit habits and reproduces them.",
+	"authors": ["KitKat"],
+	"license": "All-Rights-Reserved",
+	"environment": "client",
+	"entrypoints": {
+		"client": ["com.kitkatvisuals.neuroaura.NeuroAura"]
+	},
+	"depends": {
+		"fabricloader": ">=0.16.0",
+		"minecraft": "~1.21.4",
+		"java": ">=21",
+		"fabric-api": "*"
+	}
+}
